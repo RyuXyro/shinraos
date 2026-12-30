@@ -1,6 +1,6 @@
 #!/bin/sh
 # ==============================================================================
-# ShinraOS (FreeBSD 15.1) - Installer + Checker + Troubleshooter
+# ShinraOS (FreeBSD 15.1 - Codename Pancake) - Installer + Checker + Fixer
 # Hardware: Orico Transparent USB Enclosure + Midasforce SSD 128GB
 # Modes: (default) install+check | --check | --fix | --help
 # ==============================================================================
@@ -10,6 +10,7 @@ set -eu
 MODE="install"
 TARGET_USER="${SHINRA_USER:-}"
 LOG_FILE="/var/log/shinraos-installer.log"
+XORG_FALLBACK_CONF="/usr/local/etc/X11/xorg.conf.d/20-shinraos-fallback.conf"
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -32,9 +33,9 @@ while [ "$#" -gt 0 ]; do
         --help|-h)
             cat << 'EOF'
 Penggunaan:
-  ./install_shinraos.sh          Instalasi penuh + checker/repair
-  ./install_shinraos.sh --check  Diagnosa saja (tanpa mengubah sistem)
-  ./install_shinraos.sh --fix    Perbaiki masalah umum (pkg lock, rc.conf, Xsession, chown)
+  ./install_shinraos.sh          Instalasi penuh + DRM probe/fallback + checker/repair
+  ./install_shinraos.sh --check  Diagnosa saja (termasuk DRM/GPU & Xorg)
+  ./install_shinraos.sh --fix    Perbaiki pkg lock, rc.conf, DRM/fallback Xorg, Xsession, chown
 EOF
             exit 0
             ;;
@@ -57,7 +58,6 @@ resolve_user() {
             printf "Masukkan username pengguna ShinraOS: "
             read -r TARGET_USER
         else
-            # Cari user non-system pertama (UID >= 1001) sebagai default diagnostik
             TARGET_USER=$(awk -F: '$3 >= 1001 && $1 != "nobody" { print $1; exit }' /etc/passwd || true)
         fi
     fi
@@ -66,6 +66,142 @@ resolve_user() {
         exit 1
     fi
     USER_HOME=$(eval echo "~$TARGET_USER")
+}
+
+detect_gpu_vendor() {
+    VGA_INFO=$(pciconf -lv 2>/dev/null | awk '/vga|display/ {flag=1} flag; /^$/ {flag=0}' || true)
+    if printf "%s" "$VGA_INFO" | grep -qiE 'nvidia'; then
+        echo "nvidia"
+    elif printf "%s" "$VGA_INFO" | grep -qiE 'amd|ati|radeon'; then
+        echo "amd"
+    elif printf "%s" "$VGA_INFO" | grep -qiE 'intel'; then
+        echo "intel"
+    else
+        echo "unknown"
+    fi
+}
+
+drm_kmod_installed() {
+    pkg info -q 2>/dev/null | grep -qE '^drm(-[0-9]+)?-kmod'
+}
+
+write_xorg_fallback() {
+    mkdir -p "$(dirname "$XORG_FALLBACK_CONF")"
+    cat << 'EOF' > "$XORG_FALLBACK_CONF"
+Section "Device"
+    Identifier  "ShinraOS Display Fallback"
+    Driver      "scfb"
+EndSection
+
+Section "Screen"
+    Identifier  "ShinraOS Screen"
+    Device      "ShinraOS Display Fallback"
+EndSection
+EOF
+    log_ok "Menulis konfigurasi fallback Xorg: $XORG_FALLBACK_CONF"
+}
+
+configure_drm_and_kld() {
+    local do_fix="$1"
+    local gpu
+    gpu=$(detect_gpu_vendor)
+    log_info "Deteksi GPU: $gpu"
+
+    # Bersihkan entri metaport 'drm-kmod' yang tidak bisa di-load langsung oleh kld
+    current_kld=$(sysrc -n kld_list 2>/dev/null || true)
+    if printf "%s" "$current_kld" | grep -qw 'drm-kmod'; then
+        log_warn "Ditemukan metaport 'drm-kmod' di kld_list (bukan file .ko)."
+        mark_issue
+        if [ "$do_fix" = "1" ]; then
+            sysrc kld_list-="drm-kmod" >>"$LOG_FILE" 2>&1 || true
+            log_ok "Menghapus 'drm-kmod' dari kld_list."
+        fi
+    fi
+
+    kmod_target=""
+    case "$gpu" in
+        intel) kmod_target="i915kms" ;;
+        amd)   kmod_target="amdgpu" ;;
+        nvidia) kmod_target="" ;;
+        *)     kmod_target="" ;;
+    esac
+
+    if drm_kmod_installed; then
+        log_ok "Paket DRM kmod terpasang."
+        if [ -n "$kmod_target" ]; then
+            if ! printf "%s" "$(sysrc -n kld_list 2>/dev/null || true)" | grep -qw "$kmod_target"; then
+                log_warn "Modul $kmod_target belum ada di kld_list."
+                mark_issue
+                if [ "$do_fix" = "1" ]; then
+                    sysrc kld_list+="$kmod_target" >>"$LOG_FILE" 2>&1 || true
+                    kldload "$kmod_target" >>"$LOG_FILE" 2>&1 || true
+                    log_ok "Menambahkan & mencoba memuat modul $kmod_target."
+                fi
+            fi
+        fi
+        # Jika /dev/dri belum muncul, pasang fallback scfb agar SDDM tetap tampil
+        if [ ! -e /dev/dri/card0 ] && [ ! -f "$XORG_FALLBACK_CONF" ]; then
+            log_warn "/dev/dri/card0 belum tersedia; fallback Xorg belum dibuat."
+            mark_issue
+            if [ "$do_fix" = "1" ]; then
+                write_xorg_fallback
+            fi
+        fi
+    else
+        log_warn "Tidak ada paket drm-kmod terpasang di sistem."
+        mark_issue
+        if [ "$do_fix" = "1" ]; then
+            write_xorg_fallback
+        fi
+    fi
+}
+
+install_pkg_safe() {
+    local pkg_name="$1"
+    if pkg info -q "$pkg_name" 2>/dev/null; then
+        log_ok "Sudah terpasang: $pkg_name"
+        return 0
+    fi
+    if pkg install -y "$pkg_name" >>"$LOG_FILE" 2>&1; then
+        log_ok "Terinstal: $pkg_name"
+        return 0
+    else
+        log_warn "Gagal/tidak ada di repo: $pkg_name (lihat $LOG_FILE)"
+        return 1
+    fi
+}
+
+install_drm_stack() {
+    local gpu
+    gpu=$(detect_gpu_vendor)
+    local drm_installed=0
+
+    for candidate in drm-kmod drm-61-kmod drm-66-kmod drm-515-kmod; do
+        if pkg rquery '%n' "$candidate" >/dev/null 2>&1; then
+            if install_pkg_safe "$candidate"; then
+                drm_installed=1
+                break
+            fi
+        fi
+    done
+
+    if [ "$drm_installed" -eq 1 ]; then
+        install_pkg_safe "gpu-firmware-kmod" || true
+        case "$gpu" in
+            intel) sysrc kld_list+="i915kms" >>"$LOG_FILE" 2>&1 || true ;;
+            amd)   sysrc kld_list+="amdgpu" >>"$LOG_FILE" 2>&1 || true ;;
+            nvidia)
+                install_pkg_safe "nvidia-drm-kmod" || true
+                sysrc kld_list+="nvidia-modeset" >>"$LOG_FILE" 2>&1 || true
+                ;;
+        esac
+        rm -f "$XORG_FALLBACK_CONF"
+    else
+        log_warn "Varian drm-kmod tidak tersedia di repo aktif; mengaktifkan driver fallback scfb/vesa."
+        install_pkg_safe "xf86-video-scfb" || true
+        install_pkg_safe "xf86-video-vesa" || true
+        write_xorg_fallback
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -77,7 +213,6 @@ run_checker() {
 
     log_info "=== ShinraOS Checker (mode fix=${do_fix}) ==="
 
-    # 1. FreeBSD release & disk space (SSD 128GB)
     REL=$(freebsd-version 2>/dev/null || uname -r)
     log_info "Versi sistem: $REL"
     AVAIL_KB=$(df -k / | awk 'NR==2 {print $4}')
@@ -88,7 +223,6 @@ run_checker() {
         log_ok "Sisa ruang '/' mencukupi."
     fi
 
-    # 2. Lock file / repo pkg
     if [ -f /var/db/pkg/lock ] || pgrep -x pkg >/dev/null 2>&1; then
         log_warn "Terdeteksi lock/proses pkg aktif."
         mark_issue
@@ -98,7 +232,6 @@ run_checker() {
         fi
     fi
 
-    # 3. Boot delay & mount USB
     if ! grep -q 'kern.cam.boot_delay' /boot/loader.conf 2>/dev/null; then
         log_warn "kern.cam.boot_delay belum ada di /boot/loader.conf."
         mark_issue
@@ -110,7 +243,8 @@ run_checker() {
         log_ok "kern.cam.boot_delay terkonfigurasi."
     fi
 
-    # 4. Layanan rc.conf & grup user
+    configure_drm_and_kld "$do_fix"
+
     for svc in dbus_enable sddm_enable moused_enable; do
         val=$(sysrc -n "$svc" 2>/dev/null || echo "NO")
         if [ "$val" != "YES" ]; then
@@ -134,7 +268,6 @@ run_checker() {
         fi
     done
 
-    # 5. SDDM Xsession entry
     XSESS="/usr/local/share/xsessions/icewm-session.desktop"
     if [ ! -f "$XSESS" ]; then
         log_warn "File sesi SDDM hilang: $XSESS"
@@ -154,7 +287,6 @@ EOF
         fi
     fi
 
-    # 6. Binary & paket penting (dengan fallback gtk-arc-themes)
     for bin in Xorg icewm sddm falkon pcmanfm xfce4-terminal mousepad audacious celluloid viewnior lxappearance jgmenu_run; do
         if ! command -v "$bin" >/dev/null 2>&1; then
             log_warn "Binary tidak ditemukan di PATH: $bin"
@@ -167,7 +299,6 @@ EOF
         mark_issue
     fi
 
-    # 7. Kepemilikan folder user
     for d in "$USER_HOME/.icewm" "$USER_HOME/.config" "$USER_HOME/.config/jgmenu" "$USER_HOME/.config/gtk-3.0"; do
         if [ -d "$d" ]; then
             owner=$(stat -f "%Su" "$d" 2>/dev/null || true)
@@ -182,7 +313,6 @@ EOF
         fi
     done
 
-    # 8. Ringkasan audio (informasi)
     if [ -r /dev/sndstat ]; then
         log_info "Audio default: $(grep -E 'default:' /dev/sndstat 2>/dev/null || echo 'cek cat /dev/sndstat')"
     fi
@@ -191,19 +321,6 @@ EOF
         log_ok "Tidak ada masalah terdeteksi."
     else
         log_warn "Total temuan: $ISSUES (jalankan dengan --fix untuk perbaikan otomatis)."
-    fi
-}
-
-install_pkg_safe() {
-    local pkg_name="$1"
-    if pkg info -q "$pkg_name" 2>/dev/null; then
-        log_ok "Sudah terpasang: $pkg_name"
-        return 0
-    fi
-    if pkg install -y "$pkg_name" >>"$LOG_FILE" 2>&1; then
-        log_ok "Terinstal: $pkg_name"
-    else
-        log_warn "Gagal/tidak ada di repo: $pkg_name (lihat $LOG_FILE)"
     fi
 }
 
@@ -222,7 +339,7 @@ fi
 # ------------------------------------------------------------------------------
 # INSTALLER UTAMA
 # ------------------------------------------------------------------------------
-log_info "Memulai instalasi ShinraOS untuk user: $TARGET_USER ($USER_HOME)"
+log_info "Memulai instalasi ShinraOS Pancake untuk user: $TARGET_USER ($USER_HOME)"
 
 if ! grep -q 'vfs.usermount=1' /etc/sysctl.conf 2>/dev/null; then
     echo "vfs.usermount=1" >> /etc/sysctl.conf
@@ -238,14 +355,15 @@ networkmgr mixertui dunst libnotify picom papirus-icon-theme
 noto-basic noto-emoji gvfs fusefs-exfat fusefs-ntfs sudo
 "
 for p in $CORE_PKGS; do
-    install_pkg_safe "$p"
+    install_pkg_safe "$p" || true
 done
 
-# Cek nama paket Arc di repo aktif (gtk-arc-themes vs gtk-arc-theme)
+install_drm_stack
+
 if pkg rquery '%n' gtk-arc-themes >/dev/null 2>&1; then
-    install_pkg_safe "gtk-arc-themes"
+    install_pkg_safe "gtk-arc-themes" || true
 elif pkg rquery '%n' gtk-arc-theme >/dev/null 2>&1; then
-    install_pkg_safe "gtk-arc-theme"
+    install_pkg_safe "gtk-arc-theme" || true
 else
     log_warn "Paket tema Arc tidak ditemukan di repo aktif; lanjutkan dengan tema bawaan."
 fi
@@ -348,6 +466,5 @@ chmod +x "$USER_HOME/.xinitrc"
 
 chown -R "$TARGET_USER:$TARGET_USER" "$USER_HOME/.icewm" "$USER_HOME/.config" "$USER_HOME/.xinitrc"
 
-# Jalankan checker & repair otomatis di akhir instalasi
 run_checker "1"
 log_info "Selesai. Log tersimpan di $LOG_FILE. Silakan reboot lalu pilih sesi IceWM di SDDM."
