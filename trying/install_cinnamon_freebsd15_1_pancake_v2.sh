@@ -33,9 +33,9 @@ while [ "$#" -gt 0 ]; do
         --help|-h)
             cat << 'EOF'
 Penggunaan:
-  ./install_cinnamon_freebsd15_1_pancake.sh          Instalasi penuh Cinnamon + DRM probe/fallback + checker/repair
-  ./install_cinnamon_freebsd15_1_pancake.sh --check  Diagnosa saja (termasuk procfs, DRM/GPU, SDDM & Xorg)
-  ./install_cinnamon_freebsd15_1_pancake.sh --fix    Perbaiki pkg lock, procfs, rc.conf, DRM/fallback Xorg, Xsession, chown
+  ./install_cinnamon_freebsd15_1_pancake-v2.sh          Instalasi penuh Cinnamon + DRM probe/fallback + checker/repair
+  ./install_cinnamon_freebsd15_1_pancake-v2.sh --check  Diagnosa saja (termasuk procfs, DRM/GPU, SDDM & Xorg)
+  ./install_cinnamon_freebsd15_1_pancake-v2.sh --fix    Perbaiki pkg lock, procfs, rc.conf (bersihkan amdgpu & muat i915kms), Xorg, Xsession, chown
 EOF
             exit 0
             ;;
@@ -69,15 +69,25 @@ resolve_user() {
 }
 
 detect_gpu_vendor() {
-    VGA_INFO=$(pciconf -lv 2>/dev/null | awk '/vga|display/ {flag=1} flag; /^$/ {flag=0}' || true)
-    if printf "%s" "$VGA_INFO" | grep -qiE 'nvidia'; then
+    # Fokus pada baris device vga/display saja agar tidak salah tangkap vendor bridge/audio
+    VGA_BLOCK=$(pciconf -lv 2>/dev/null | awk '/^(vgapci|drm)[0-9]*@/ {flag=1} flag; flag && /^$/ {flag=0}' || true)
+    if printf "%s" "$VGA_BLOCK" | grep -qiE 'nvidia'; then
         echo "nvidia"
-    elif printf "%s" "$VGA_INFO" | grep -qiE 'amd|ati|radeon'; then
-        echo "amd"
-    elif printf "%s" "$VGA_INFO" | grep -qiE 'intel'; then
+    elif printf "%s" "$VGA_BLOCK" | grep -qiE 'intel'; then
         echo "intel"
+    elif printf "%s" "$VGA_BLOCK" | grep -qiE 'amd|ati|radeon'; then
+        echo "amd"
     else
-        echo "unknown"
+        # Fallback jika format pciconf berbeda
+        if pciconf -lv 2>/dev/null | grep -iE 'class=0x030' | grep -qi 'intel'; then
+            echo "intel"
+        elif pciconf -lv 2>/dev/null | grep -iE 'class=0x030' | grep -qiE 'amd|ati|radeon'; then
+            echo "amd"
+        elif pciconf -lv 2>/dev/null | grep -iE 'class=0x030' | grep -qi 'nvidia'; then
+            echo "nvidia"
+        else
+            echo "unknown"
+        fi
     fi
 }
 
@@ -114,7 +124,7 @@ configure_procfs() {
         log_ok "procfs sudah terdaftar di /etc/fstab."
     fi
 
-    if ! mount -t procfs | grep -q ' on /proc '; then
+    if ! mount | grep -qE '^procfs on /proc '; then
         log_warn "/proc (procfs) belum ter-mount."
         mark_issue
         if [ "$do_fix" = "1" ]; then
@@ -132,8 +142,9 @@ configure_drm_and_kld() {
     gpu=$(detect_gpu_vendor)
     log_info "Deteksi GPU: $gpu"
 
-    # Bersihkan entri metaport 'drm-kmod' yang tidak bisa di-load langsung oleh kld
     current_kld=$(sysrc -n kld_list 2>/dev/null || true)
+
+    # Bersihkan entri metaport 'drm-kmod' yang tidak bisa di-load langsung oleh kld
     if printf "%s" "$current_kld" | grep -qw 'drm-kmod'; then
         log_warn "Ditemukan metaport 'drm-kmod' di kld_list (bukan file .ko)."
         mark_issue
@@ -143,13 +154,38 @@ configure_drm_and_kld() {
         fi
     fi
 
+    # Tentukan modul target & bersihkan modul GPU yang salah di rc.conf
     kmod_target=""
+    wrong_kmods=""
     case "$gpu" in
-        intel) kmod_target="i915kms" ;;
-        amd)   kmod_target="amdgpu" ;;
-        nvidia) kmod_target="" ;;
-        *)     kmod_target="" ;;
+        intel)
+            kmod_target="i915kms"
+            wrong_kmods="amdgpu radeonkms"
+            ;;
+        amd)
+            kmod_target="amdgpu"
+            wrong_kmods="i915kms"
+            ;;
+        nvidia)
+            kmod_target=""
+            wrong_kmods="i915kms amdgpu"
+            ;;
+        *)
+            kmod_target=""
+            wrong_kmods=""
+            ;;
     esac
+
+    for wk in $wrong_kmods; do
+        if printf "%s" "$(sysrc -n kld_list 2>/dev/null || true)" | grep -qw "$wk"; then
+            log_warn "Ditemukan modul GPU yang tidak cocok ($wk) di kld_list untuk GPU $gpu."
+            mark_issue
+            if [ "$do_fix" = "1" ]; then
+                sysrc kld_list-="$wk" >>"$LOG_FILE" 2>&1 || true
+                log_ok "Menghapus '$wk' dari kld_list di /etc/rc.conf."
+            fi
+        fi
+    done
 
     if drm_kmod_installed; then
         log_ok "Paket DRM kmod terpasang."
@@ -159,17 +195,32 @@ configure_drm_and_kld() {
                 mark_issue
                 if [ "$do_fix" = "1" ]; then
                     sysrc kld_list+="$kmod_target" >>"$LOG_FILE" 2>&1 || true
-                    kldload "$kmod_target" >>"$LOG_FILE" 2>&1 || true
-                    log_ok "Menambahkan & mencoba memuat modul $kmod_target."
+                    log_ok "Menambahkan $kmod_target ke kld_list di /etc/rc.conf."
                 fi
             fi
+            if [ "$do_fix" = "1" ] && ! kldstat -q -m "$kmod_target" 2>/dev/null; then
+                kldload "$kmod_target" >>"$LOG_FILE" 2>&1 || true
+                log_ok "Mencoba memuat modul $kmod_target sekarang."
+            fi
         fi
-        # Jika /dev/dri belum muncul, pasang fallback scfb agar SDDM tetap tampil
-        if [ ! -e /dev/dri/card0 ] && [ ! -f "$XORG_FALLBACK_CONF" ]; then
-            log_warn "/dev/dri/card0 belum tersedia; fallback Xorg belum dibuat."
-            mark_issue
-            if [ "$do_fix" = "1" ]; then
-                write_xorg_fallback
+
+        # Jika /dev/dri/card0 sudah ada, hapus fallback scfb agar tidak bentrok dengan DRM/modesetting
+        if [ -e /dev/dri/card0 ]; then
+            if [ -f "$XORG_FALLBACK_CONF" ]; then
+                log_warn "DRM /dev/dri/card0 aktif, tetapi fallback scfb masih ada (bisa memicu 'unable to start backend')."
+                mark_issue
+                if [ "$do_fix" = "1" ]; then
+                    rm -f "$XORG_FALLBACK_CONF"
+                    log_ok "Menghapus $XORG_FALLBACK_CONF."
+                fi
+            fi
+        else
+            if [ ! -f "$XORG_FALLBACK_CONF" ]; then
+                log_warn "/dev/dri/card0 belum tersedia; fallback Xorg belum dibuat."
+                mark_issue
+                if [ "$do_fix" = "1" ]; then
+                    write_xorg_fallback
+                fi
             fi
         fi
     else
@@ -213,8 +264,16 @@ install_drm_stack() {
     if [ "$drm_installed" -eq 1 ]; then
         install_pkg_safe "gpu-firmware-kmod" || true
         case "$gpu" in
-            intel) sysrc kld_list+="i915kms" >>"$LOG_FILE" 2>&1 || true ;;
-            amd)   sysrc kld_list+="amdgpu" >>"$LOG_FILE" 2>&1 || true ;;
+            intel)
+                sysrc kld_list-="amdgpu" >>"$LOG_FILE" 2>&1 || true
+                sysrc kld_list+="i915kms" >>"$LOG_FILE" 2>&1 || true
+                kldload i915kms >>"$LOG_FILE" 2>&1 || true
+                ;;
+            amd)
+                sysrc kld_list-="i915kms" >>"$LOG_FILE" 2>&1 || true
+                sysrc kld_list+="amdgpu" >>"$LOG_FILE" 2>&1 || true
+                kldload amdgpu >>"$LOG_FILE" 2>&1 || true
+                ;;
             nvidia)
                 install_pkg_safe "nvidia-drm-kmod" || true
                 sysrc kld_list+="nvidia-modeset" >>"$LOG_FILE" 2>&1 || true
@@ -223,7 +282,6 @@ install_drm_stack() {
         rm -f "$XORG_FALLBACK_CONF"
     else
         log_warn "Varian drm-kmod tidak tersedia di repo aktif; mengaktifkan driver fallback scfb/vesa."
-        log_warn "Catatan: Muffin (compositor Cinnamon) mungkin terasa lambat di atas driver fallback scfb."
         install_pkg_safe "xf86-video-scfb" || true
         install_pkg_safe "xf86-video-vesa" || true
         write_xorg_fallback
@@ -306,8 +364,8 @@ run_checker() {
 [Desktop Entry]
 Name=Cinnamon (ShinraOS)
 Comment=This session logs you into Cinnamon
-Exec=cinnamon-session-cinnamon
-TryExec=cinnamon-session-cinnamon
+Exec=cinnamon-session
+TryExec=cinnamon-session
 Icon=cinnamon
 Type=Application
 EOF
@@ -324,7 +382,7 @@ EOF
         fi
     done
 
-    if ! pkg info -q gtk-arc-themes gtk-arc-theme 2>/dev/null; then
+    if ! pkg info -q gtk-arc-themes 2>/dev/null && ! pkg info -q gtk-arc-theme 2>/dev/null; then
         log_warn "Paket tema Arc (gtk-arc-themes / gtk-arc-theme) belum terpasang."
         mark_issue
     fi
@@ -427,8 +485,8 @@ cat << 'EOF' > "$USER_HOME/.xinitrc"
 export XDG_CURRENT_DESKTOP=X-Cinnamon
 export DESKTOP_SESSION=cinnamon
 export GTK_THEME=Arc-Dark
-if command -v ck-launch-session >/dev/null 2>&1; then
-    exec ck-launch-session cinnamon-session
+if command -v dbus-launch >/dev/null 2>&1; then
+    exec dbus-launch --exit-with-session cinnamon-session
 else
     exec cinnamon-session
 fi
