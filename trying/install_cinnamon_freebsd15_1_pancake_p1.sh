@@ -1,6 +1,7 @@
 #!/bin/sh
 # ==============================================================================
 # ShinraOS (FreeBSD 15.1 - Codename Pancake) - Cinnamon Installer + Checker + Fixer
+# Revisi: p4 (ganti penamaan dari v-sekian menjadi p1..p4)
 # Hardware: Orico Transparent USB Enclosure + Midasforce SSD 128GB
 # Modes: (default) install+check | --check | --fix | --help
 # ==============================================================================
@@ -34,9 +35,9 @@ while [ "$#" -gt 0 ]; do
         --help|-h)
             cat << 'EOF'
 Penggunaan:
-  ./install_cinnamon_freebsd15_1_pancake-v3.sh          Instalasi penuh Cinnamon + anti-auto-shutdown baterai soak + DRM probe/fallback
-  ./install_cinnamon_freebsd15_1_pancake-v3.sh --check  Diagnosa saja (termasuk UPower, baterai soak, procfs, DRM/GPU, SDDM & Xorg)
-  ./install_cinnamon_freebsd15_1_pancake-v3.sh --fix    Perbaiki UPower/dconf (cegah auto-shutdown), pkg lock, procfs, rc.conf, Xorg, chown
+  ./install_cinnamon_freebsd15_1_pancake-p4.sh          Instalasi penuh Cinnamon + proteksi baterai soak + DRM probe/fallback
+  ./install_cinnamon_freebsd15_1_pancake-p4.sh --check  Diagnosa saja (termasuk UPower, csd-power, procfs, DRM/GPU, SDDM & Xorg)
+  ./install_cinnamon_freebsd15_1_pancake-p4.sh --fix    Perbaiki UPower/dconf/autostart, pkg lock, procfs, rc.conf, Xorg, chown
 EOF
             exit 0
             ;;
@@ -70,7 +71,6 @@ resolve_user() {
 }
 
 detect_gpu_vendor() {
-    # Fokus pada baris device vga/display saja agar tidak salah tangkap vendor bridge/audio
     VGA_BLOCK=$(pciconf -lv 2>/dev/null | awk '/^(vgapci|drm)[0-9]*@/ {flag=1} flag; flag && /^$/ {flag=0}' || true)
     if printf "%s" "$VGA_BLOCK" | grep -qiE 'nvidia'; then
         echo "nvidia"
@@ -140,71 +140,82 @@ configure_power_safeguards() {
     local do_fix="$1"
     log_info "Memeriksa proteksi auto-shutdown untuk laptop dengan baterai soak..."
 
-    # 1. UPower: matikan CriticalPowerAction=PowerOff agar tidak mematikan laptop saat baterai terbaca 0%
-    if [ -d /usr/local/etc/UPower ] || [ -f "$UPOWER_CONF" ]; then
-        if [ -f "$UPOWER_CONF" ] && grep -qE '^CriticalPowerAction=Ignore$' "$UPOWER_CONF" 2>/dev/null; then
-            log_ok "UPower CriticalPowerAction sudah diatur ke Ignore."
-        else
-            log_warn "UPower CriticalPowerAction belum diatur ke Ignore (bisa memicu shutdown otomatis saat baterai soak)."
-            mark_issue
-            if [ "$do_fix" = "1" ]; then
-                mkdir -p /usr/local/etc/UPower
-                if [ -f "$UPOWER_CONF" ]; then
-                    if grep -qE '^#?CriticalPowerAction=' "$UPOWER_CONF"; then
-                        sed -i '' 's/^#\?CriticalPowerAction=.*/CriticalPowerAction=Ignore/' "$UPOWER_CONF"
-                    else
-                        printf "\nCriticalPowerAction=Ignore\n" >> "$UPOWER_CONF"
-                    fi
-                else
-                    cat << 'EOF' > "$UPOWER_CONF"
-[UPower]
-UsePercentageForPolicy=false
-CriticalPowerAction=Ignore
-EOF
-                fi
-                log_ok "Menyetel CriticalPowerAction=Ignore di $UPOWER_CONF."
-            fi
-        fi
+    # 1. UPower: matikan CriticalPowerAction=PowerOff & set IgnoreLid=true
+    if [ -f "$UPOWER_CONF" ] && grep -qE '^CriticalPowerAction=Ignore$' "$UPOWER_CONF" 2>/dev/null; then
+        log_ok "UPower CriticalPowerAction sudah diatur ke Ignore."
     else
-        log_info "Direktori /usr/local/etc/UPower belum ada; akan dibuat jika --fix dijalankan."
+        log_warn "UPower CriticalPowerAction belum diatur ke Ignore."
+        mark_issue
         if [ "$do_fix" = "1" ]; then
             mkdir -p /usr/local/etc/UPower
             cat << 'EOF' > "$UPOWER_CONF"
 [UPower]
+EnableWattsUpPro=false
+NoPollBatteries=false
+IgnoreLid=true
 UsePercentageForPolicy=false
+PercentageLow=0
+PercentageCritical=0
+PercentageAction=0
+TimeLow=0
+TimeCritical=0
+TimeAction=0
 CriticalPowerAction=Ignore
 EOF
-            log_ok "Membuat $UPOWER_CONF dengan CriticalPowerAction=Ignore."
+            log_ok "Menulis ulang $UPOWER_CONF dengan proteksi penuh (CriticalPowerAction=Ignore, IgnoreLid=true, threshold=0)."
         fi
     fi
 
-    # 2. Cinnamon Power Settings via dconf / gsettings (jika tersedia)
-    if command -v gsettings >/dev/null 2>&1; then
-        if [ "$do_fix" = "1" ]; then
-            su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power critical-battery-action 'nothing'" >>"$LOG_FILE" 2>&1 || true
-            su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-ac-timeout 0" >>"$LOG_FILE" 2>&1 || true
-            su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-battery-timeout 0" >>"$LOG_FILE" 2>&1 || true
-            su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'" >>"$LOG_FILE" 2>&1 || true
-            su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'" >>"$LOG_FILE" 2>&1 || true
-            log_ok "Menyetel pengaturan daya Cinnamon ke 'nothing' (nonaktifkan auto-shutdown/suspend)."
-        fi
+    # 2. Override dconf sistem (/usr/local/etc/dconf) + user gsettings
+    if [ "$do_fix" = "1" ]; then
+        mkdir -p /usr/local/etc/dconf/profile /usr/local/etc/dconf/db/local.d
+        cat << 'EOF' > /usr/local/etc/dconf/profile/user
+user-db:user
+system-db:local
+EOF
+        cat << 'EOF' > /usr/local/etc/dconf/db/local.d/00-shinraos-power
+[org/cinnamon/settings-daemon/plugins/power]
+critical-battery-action='nothing'
+sleep-inactive-ac-timeout=0
+sleep-inactive-battery-timeout=0
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+lid-close-ac-action='nothing'
+lid-close-battery-action='nothing'
+EOF
+        command -v dconf >/dev/null 2>&1 && dconf update >>"$LOG_FILE" 2>&1 || true
+        log_ok "Menulis lock/default sistem dconf untuk power Cinnamon."
     fi
 
-    # 3. Nonaktifkan autostart csd-power / xfce4-power-manager jika user ingin aman penuh
+    if command -v gsettings >/dev/null 2>&1 && [ "$do_fix" = "1" ]; then
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power critical-battery-action 'nothing'" >>"$LOG_FILE" 2>&1 || true
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-ac-timeout 0" >>"$LOG_FILE" 2>&1 || true
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-battery-timeout 0" >>"$LOG_FILE" 2>&1 || true
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'" >>"$LOG_FILE" 2>&1 || true
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'" >>"$LOG_FILE" 2>&1 || true
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power lid-close-ac-action 'nothing'" >>"$LOG_FILE" 2>&1 || true
+        su -m "$TARGET_USER" -c "dbus-launch gsettings set org.cinnamon.settings-daemon.plugins.power lid-close-battery-action 'nothing'" >>"$LOG_FILE" 2>&1 || true
+        log_ok "Menyetel gsettings daya Cinnamon user $TARGET_USER ke 'nothing'."
+    fi
+
+    # 3. Nonaktifkan autostart power manager di XFCE & Cinnamon (jika tidak dibutuhkan)
     AUTOSTART_DIR="$USER_HOME/.config/autostart"
     mkdir -p "$AUTOSTART_DIR"
     if [ "$do_fix" = "1" ]; then
-        cat << 'EOF' > "$AUTOSTART_DIR/xfce4-power-manager.desktop"
+        for f in xfce4-power-manager.desktop cinnamon-settings-daemon-power.desktop; do
+            cat << 'EOF' > "$AUTOSTART_DIR/$f"
 [Desktop Entry]
 Hidden=true
 EOF
-        chown "$TARGET_USER:$TARGET_USER" "$AUTOSTART_DIR/xfce4-power-manager.desktop"
-        log_ok "Menonaktifkan autostart xfce4-power-manager (jika ada)."
+            chown "$TARGET_USER:$TARGET_USER" "$AUTOSTART_DIR/$f"
+        done
+        log_ok "Menonaktifkan autostart xfce4-power-manager dan cinnamon-settings-daemon-power."
     fi
 
-    # 4. Pastikan powerd_enable=NO atau sesuai kebutuhan agar tidak memicu throttling USB/drop daya
-    if [ "$(sysrc -n powerd_enable 2>/dev/null || echo NO)" = "YES" ]; then
-        log_warn "powerd_enable=YES terdeteksi (opsional: bisa dimatikan jika laptop terasa tidak stabil)."
+    # 4. Restart upowerd jika sedang berjalan agar langsung membaca config baru
+    if [ "$do_fix" = "1" ] && pgrep -x upowerd >/dev/null 2>&1; then
+        pkill -x upowerd || true
+        log_ok "Menghentikan sementara upowerd agar memuat ulang $UPOWER_CONF."
     fi
 }
 
@@ -216,7 +227,6 @@ configure_drm_and_kld() {
 
     current_kld=$(sysrc -n kld_list 2>/dev/null || true)
 
-    # Bersihkan entri metaport 'drm-kmod' yang tidak bisa di-load langsung oleh kld
     if printf "%s" "$current_kld" | grep -qw 'drm-kmod'; then
         log_warn "Ditemukan metaport 'drm-kmod' di kld_list (bukan file .ko)."
         mark_issue
@@ -365,7 +375,7 @@ run_checker() {
     local do_fix="$1"
     ISSUES=0
 
-    log_info "=== ShinraOS Cinnamon Checker (mode fix=${do_fix}) ==="
+    log_info "=== ShinraOS Cinnamon Checker p4 (mode fix=${do_fix}) ==="
 
     REL=$(freebsd-version 2>/dev/null || uname -r)
     log_info "Versi sistem: $REL"
@@ -498,7 +508,7 @@ fi
 # ------------------------------------------------------------------------------
 # INSTALLER UTAMA
 # ------------------------------------------------------------------------------
-log_info "Memulai instalasi ShinraOS Pancake (Cinnamon) untuk user: $TARGET_USER ($USER_HOME)"
+log_info "Memulai instalasi ShinraOS Pancake (Cinnamon) p4 untuk user: $TARGET_USER ($USER_HOME)"
 
 if ! grep -q 'vfs.usermount=1' /etc/sysctl.conf 2>/dev/null; then
     echo "vfs.usermount=1" >> /etc/sysctl.conf
@@ -567,4 +577,4 @@ chmod +x "$USER_HOME/.xinitrc"
 chown -R "$TARGET_USER:$TARGET_USER" "$USER_HOME/.config" "$USER_HOME/.xinitrc"
 
 run_checker "1"
-log_info "Selesai. Log tersimpan di $LOG_FILE. Silakan reboot lalu pilih sesi Cinnamon di SDDM."
+log_info "Selesai (p4). Log tersimpan di $LOG_FILE. Silakan reboot lalu pilih sesi Cinnamon di SDDM."
