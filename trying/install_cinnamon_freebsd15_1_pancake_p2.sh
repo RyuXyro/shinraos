@@ -1,7 +1,7 @@
 #!/bin/sh
 # ==============================================================================
 # ShinraOS (FreeBSD 15.1 - Codename Pancake) - Cinnamon Installer + Checker + Fixer
-# Revisi: p4 (ganti penamaan dari v-sekian menjadi p1..p4)
+# Revisi: p5 (Polkit + ACPI/devd + UPower + dconf + ConsoleKit2 + i915kms fix)
 # Hardware: Orico Transparent USB Enclosure + Midasforce SSD 128GB
 # Modes: (default) install+check | --check | --fix | --help
 # ==============================================================================
@@ -13,6 +13,8 @@ TARGET_USER="${SHINRA_USER:-}"
 LOG_FILE="/var/log/shinraos-cinnamon-installer.log"
 XORG_FALLBACK_CONF="/usr/local/etc/X11/xorg.conf.d/20-shinraos-fallback.conf"
 UPOWER_CONF="/usr/local/etc/UPower/UPower.conf"
+POLKIT_RULE="/usr/local/etc/polkit-1/rules.d/50-shinraos-no-auto-poweroff.rules"
+SYSCTL_CONF="/etc/sysctl.conf"
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -35,9 +37,9 @@ while [ "$#" -gt 0 ]; do
         --help|-h)
             cat << 'EOF'
 Penggunaan:
-  ./install_cinnamon_freebsd15_1_pancake-p4.sh          Instalasi penuh Cinnamon + proteksi baterai soak + DRM probe/fallback
-  ./install_cinnamon_freebsd15_1_pancake-p4.sh --check  Diagnosa saja (termasuk UPower, csd-power, procfs, DRM/GPU, SDDM & Xorg)
-  ./install_cinnamon_freebsd15_1_pancake-p4.sh --fix    Perbaiki UPower/dconf/autostart, pkg lock, procfs, rc.conf, Xorg, chown
+  ./install_cinnamon_freebsd15_1_pancake-p5.sh          Instalasi penuh Cinnamon + proteksi penuh baterai soak (p5)
+  ./install_cinnamon_freebsd15_1_pancake-p5.sh --check  Diagnosa saja (UPower, Polkit, ACPI, procfs, DRM/GPU, SDDM & Xorg)
+  ./install_cinnamon_freebsd15_1_pancake-p5.sh --fix    Perbaiki UPower/Polkit/ACPI/dconf/autostart, pkg lock, procfs, rc.conf, Xorg, chown
 EOF
             exit 0
             ;;
@@ -138,7 +140,7 @@ configure_procfs() {
 
 configure_power_safeguards() {
     local do_fix="$1"
-    log_info "Memeriksa proteksi auto-shutdown untuk laptop dengan baterai soak..."
+    log_info "Memeriksa proteksi auto-shutdown (p5: UPower + Polkit + ACPI + dconf + Autostart)..."
 
     # 1. UPower: matikan CriticalPowerAction=PowerOff & set IgnoreLid=true
     if [ -f "$UPOWER_CONF" ] && grep -qE '^CriticalPowerAction=Ignore$' "$UPOWER_CONF" 2>/dev/null; then
@@ -162,11 +164,50 @@ TimeCritical=0
 TimeAction=0
 CriticalPowerAction=Ignore
 EOF
-            log_ok "Menulis ulang $UPOWER_CONF dengan proteksi penuh (CriticalPowerAction=Ignore, IgnoreLid=true, threshold=0)."
+            log_ok "Menulis ulang $UPOWER_CONF (CriticalPowerAction=Ignore, IgnoreLid=true, threshold=0)."
         fi
     fi
 
-    # 2. Override dconf sistem (/usr/local/etc/dconf) + user gsettings
+    # 2. Polkit rule: blokir shutdown/suspend/hibernate otomatis dari ConsoleKit2/login1
+    if [ -f "$POLKIT_RULE" ]; then
+        log_ok "Aturan Polkit anti-auto-poweroff sudah terpasang: $POLKIT_RULE"
+    else
+        log_warn "Aturan Polkit anti-auto-poweroff belum terpasang."
+        mark_issue
+        if [ "$do_fix" = "1" ]; then
+            mkdir -p "$(dirname "$POLKIT_RULE")"
+            cat << 'EOF' > "$POLKIT_RULE"
+// ShinraOS p5: Blokir aksi auto power-off/suspend/hibernate dari sesi desktop
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.hibernate" ||
+         action.id == "org.freedesktop.consolekit.system.stop" ||
+         action.id == "org.freedesktop.consolekit.system.stop-multiple-users" ||
+         action.id == "org.freedesktop.consolekit.system.suspend" ||
+         action.id == "org.freedesktop.consolekit.system.hibernate") &&
+        subject.local) {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+EOF
+            log_ok "Menulis aturan Polkit: $POLKIT_RULE"
+        fi
+    fi
+
+    # 3. ACPI sysctl: cegah tombol power/lid palsu memicu shutdown/sleep langsung
+    if ! grep -q '^hw.acpi.lid_switch_state=' "$SYSCTL_CONF" 2>/dev/null; then
+        log_warn "hw.acpi.lid_switch_state belum disetel ke NONE di $SYSCTL_CONF."
+        mark_issue
+        if [ "$do_fix" = "1" ]; then
+            echo "hw.acpi.lid_switch_state=NONE" >> "$SYSCTL_CONF"
+            sysctl hw.acpi.lid_switch_state=NONE >>"$LOG_FILE" 2>&1 || true
+            log_ok "Menyetel hw.acpi.lid_switch_state=NONE."
+        fi
+    fi
+
+    # 4. Override dconf sistem (/usr/local/etc/dconf) + user gsettings
     if [ "$do_fix" = "1" ]; then
         mkdir -p /usr/local/etc/dconf/profile /usr/local/etc/dconf/db/local.d
         cat << 'EOF' > /usr/local/etc/dconf/profile/user
@@ -198,7 +239,7 @@ EOF
         log_ok "Menyetel gsettings daya Cinnamon user $TARGET_USER ke 'nothing'."
     fi
 
-    # 3. Nonaktifkan autostart power manager di XFCE & Cinnamon (jika tidak dibutuhkan)
+    # 5. Nonaktifkan autostart power manager di XFCE & Cinnamon
     AUTOSTART_DIR="$USER_HOME/.config/autostart"
     mkdir -p "$AUTOSTART_DIR"
     if [ "$do_fix" = "1" ]; then
@@ -212,10 +253,10 @@ EOF
         log_ok "Menonaktifkan autostart xfce4-power-manager dan cinnamon-settings-daemon-power."
     fi
 
-    # 4. Restart upowerd jika sedang berjalan agar langsung membaca config baru
-    if [ "$do_fix" = "1" ] && pgrep -x upowerd >/dev/null 2>&1; then
-        pkill -x upowerd || true
-        log_ok "Menghentikan sementara upowerd agar memuat ulang $UPOWER_CONF."
+    # 6. Restart upowerd & polkitd jika sedang berjalan agar langsung membaca config baru
+    if [ "$do_fix" = "1" ]; then
+        pgrep -x upowerd >/dev/null 2>&1 && { pkill -x upowerd || true; log_ok "Mereload upowerd."; }
+        pgrep -x polkitd >/dev/null 2>&1 && { pkill -x polkitd || true; log_ok "Mereload polkitd."; }
     fi
 }
 
@@ -375,7 +416,7 @@ run_checker() {
     local do_fix="$1"
     ISSUES=0
 
-    log_info "=== ShinraOS Cinnamon Checker p4 (mode fix=${do_fix}) ==="
+    log_info "=== ShinraOS Cinnamon Checker p5 (mode fix=${do_fix}) ==="
 
     REL=$(freebsd-version 2>/dev/null || uname -r)
     log_info "Versi sistem: $REL"
@@ -508,10 +549,10 @@ fi
 # ------------------------------------------------------------------------------
 # INSTALLER UTAMA
 # ------------------------------------------------------------------------------
-log_info "Memulai instalasi ShinraOS Pancake (Cinnamon) p4 untuk user: $TARGET_USER ($USER_HOME)"
+log_info "Memulai instalasi ShinraOS Pancake (Cinnamon) p5 untuk user: $TARGET_USER ($USER_HOME)"
 
-if ! grep -q 'vfs.usermount=1' /etc/sysctl.conf 2>/dev/null; then
-    echo "vfs.usermount=1" >> /etc/sysctl.conf
+if ! grep -q 'vfs.usermount=1' "$SYSCTL_CONF" 2>/dev/null; then
+    echo "vfs.usermount=1" >> "$SYSCTL_CONF"
 fi
 
 configure_procfs "1"
@@ -577,4 +618,4 @@ chmod +x "$USER_HOME/.xinitrc"
 chown -R "$TARGET_USER:$TARGET_USER" "$USER_HOME/.config" "$USER_HOME/.xinitrc"
 
 run_checker "1"
-log_info "Selesai (p4). Log tersimpan di $LOG_FILE. Silakan reboot lalu pilih sesi Cinnamon di SDDM."
+log_info "Selesai (p5). Log tersimpan di $LOG_FILE. Silakan reboot lalu pilih sesi Cinnamon di SDDM."
